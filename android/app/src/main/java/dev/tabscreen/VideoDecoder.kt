@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit
 class VideoDecoder(private val mime: String, width: Int, height: Int, surface: Surface) {
     private val tag = "VideoDecoder"
     private val thread = HandlerThread("decoder").apply { start() }
-    private val codec: MediaCodec
+    private lateinit var codec: MediaCodec
     private val freeInputs = LinkedBlockingQueue<Int>()
     @Volatile private var released = false
     private var awaitingKeyframe = true
@@ -41,32 +41,58 @@ class VideoDecoder(private val mime: String, width: Int, height: Int, surface: S
         }
         val name = pickDecoder(mime, format)
         Log.i(tag, "using decoder $name for $mime ${width}x$height")
+        try {
+            start(name, format, surface)
+        } catch (e: Exception) {
+            // Some decoders reject the low-latency keys: retry with a plain format.
+            Log.w(tag, "$name rejected low-latency format, retrying plain", e)
+            val plain = MediaFormat.createVideoFormat(mime, width, height)
+            plain.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 shl 20)
+            try {
+                start(name, plain, surface)
+            } catch (e2: Exception) {
+                thread.quitSafely()
+                val max = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { it.name == name }
+                    ?.getCapabilitiesForType(mime)?.videoCapabilities
+                    ?.let { " (max ${it.supportedWidths.upper}x${it.supportedHeights.upper})" } ?: ""
+                throw IllegalStateException("$name ${width}x$height$max: ${e2.javaClass.simpleName} ${e2.message}", e2)
+            }
+        }
+    }
+
+    private fun start(name: String, format: MediaFormat, surface: Surface) {
+        freeInputs.clear()
         codec = MediaCodec.createByCodecName(name)
-        codec.setCallback(object : MediaCodec.Callback() {
-            override fun onInputBufferAvailable(c: MediaCodec, index: Int) {
-                freeInputs.offer(index)
-            }
-
-            override fun onOutputBufferAvailable(c: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
-                if (released) return
-                try {
-                    c.releaseOutputBuffer(index, true)
-                    framesRendered++
-                } catch (e: IllegalStateException) {
-                    Log.w(tag, "release output failed", e)
+        try {
+            codec.setCallback(object : MediaCodec.Callback() {
+                override fun onInputBufferAvailable(c: MediaCodec, index: Int) {
+                    freeInputs.offer(index)
                 }
-            }
 
-            override fun onError(c: MediaCodec, e: MediaCodec.CodecException) {
-                Log.e(tag, "codec error: ${e.diagnosticInfo}", e)
-            }
+                override fun onOutputBufferAvailable(c: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+                    if (released) return
+                    try {
+                        c.releaseOutputBuffer(index, true)
+                        framesRendered++
+                    } catch (e: IllegalStateException) {
+                        Log.w(tag, "release output failed", e)
+                    }
+                }
 
-            override fun onOutputFormatChanged(c: MediaCodec, f: MediaFormat) {
-                Log.i(tag, "output format: $f")
-            }
-        }, Handler(thread.looper))
-        codec.configure(format, surface, null, 0)
-        codec.start()
+                override fun onError(c: MediaCodec, e: MediaCodec.CodecException) {
+                    Log.e(tag, "codec error: ${e.diagnosticInfo}", e)
+                }
+
+                override fun onOutputFormatChanged(c: MediaCodec, f: MediaFormat) {
+                    Log.i(tag, "output format: $f")
+                }
+            }, Handler(thread.looper))
+            codec.configure(format, surface, null, 0)
+            codec.start()
+        } catch (e: Exception) {
+            codec.release() // frees the surface for the next attempt
+            throw e
+        }
     }
 
     private fun pickDecoder(mime: String, format: MediaFormat): String {

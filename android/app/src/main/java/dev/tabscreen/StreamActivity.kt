@@ -1,10 +1,12 @@
 package dev.tabscreen
 
 import android.content.pm.ActivityInfo
+import android.graphics.SurfaceTexture
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.View
 import android.view.WindowManager
@@ -105,6 +107,27 @@ class StreamActivity : AppCompatActivity(), SurfaceHolder.Callback, Connection.L
         appliedConfig = null
     }
 
+    /**
+     * Largest size, keeping the window's aspect ratio, that the decoder really accepts.
+     * Some decoders refuse panel-native sizes, so each candidate is tried on a throwaway surface.
+     */
+    private fun streamSize(width: Int, height: Int, mime: String): Pair<Int, Int> {
+        val native = maxOf(width, height)
+        var size = width to height
+        for (side in listOf(native, 2400, 2304, 2176, 2048, 1920).filter { it <= native }) {
+            val scale = side.toFloat() / native
+            size = ((width * scale).toInt() and 1.inv()) to ((height * scale).toInt() and 1.inv())
+            val texture = SurfaceTexture(false)
+            val surface = Surface(texture)
+            val ok = runCatching { VideoDecoder(mime, size.first, size.second, surface).release() }.isSuccess
+            surface.release()
+            texture.release()
+            Log.i(TAG, "probe $mime ${size.first}x${size.second}: $ok")
+            if (ok) break
+        }
+        return size
+    }
+
     private fun connect(width: Int, height: Int) {
         val dm = resources.displayMetrics
         val widthMm = width / dm.xdpi * 25.4f
@@ -114,7 +137,9 @@ class StreamActivity : AppCompatActivity(), SurfaceHolder.Callback, Connection.L
         val preferred = intent.getIntExtra(EXTRA_CODEC, 0)
         Log.i(TAG, "display ${width}x$height @${refresh}Hz, ${"%.0f".format(widthMm)}x${"%.0f".format(heightMm)}mm, codecs=$codecs preferred=$preferred")
         val audioMode = intent.getIntExtra(EXTRA_AUDIO, Protocol.AUDIO_NONE)
-        val hello = Protocol.hello(width, height, refresh, codecs, preferred, widthMm, heightMm, mode, audioMode)
+        val (streamW, streamH) = streamSize(width, height, VideoDecoder.mimeFor(if (preferred != 0) preferred else Protocol.CODEC_H264))
+        Toast.makeText(this, "Stream: ${streamW}x$streamH", Toast.LENGTH_LONG).show()
+        val hello = Protocol.hello(streamW, streamH, refresh, codecs, preferred, widthMm, heightMm, mode, audioMode)
         val pair = intent.getStringExtra(EXTRA_PAIR) ?: ""
         val host = intent.getStringExtra(EXTRA_HOST) ?: "127.0.0.1"
         val port = intent.getIntExtra(EXTRA_PORT, 7741)
@@ -183,8 +208,14 @@ class StreamActivity : AppCompatActivity(), SurfaceHolder.Callback, Connection.L
 
     override fun onClosed(reason: String) {
         ui.post {
-            Toast.makeText(this, "Disconnected: $reason", Toast.LENGTH_LONG).show()
-            finish()
+            if (isFinishing || isDestroyed) return@post
+            // A dialog (not a toast) so long errors can be read in full.
+            android.app.AlertDialog.Builder(this)
+                .setTitle("Disconnected")
+                .setMessage(reason)
+                .setPositiveButton("OK") { _, _ -> finish() }
+                .setOnCancelListener { finish() }
+                .show()
         }
     }
 
