@@ -28,7 +28,10 @@ declare -A PKGS_PACMAN=(
 install_deps(){
   if command -v pacman >/dev/null; then
     info "installing dependencies with pacman (sudo)…"
-    sudo pacman -S --needed --noconfirm rustup base-devel wayland pkgconf \
+    # The rustup package conflicts with Arch's rust/cargo, so only ask for it if there is no cargo yet.
+    local rust_pkg=()
+    command -v cargo >/dev/null || rust_pkg=(rustup)
+    sudo pacman -S --needed --noconfirm "${rust_pkg[@]}" base-devel wayland pkgconf \
       gstreamer gst-plugins-base gst-plugins-good gst-plugin-pipewire gst-plugins-bad gst-plugin-va \
       libva-utils libpulse || die "pacman failed"
     # A Mesa VA-API driver for your GPU (AMD/Intel). NVIDIA users: install libva-nvidia-driver.
